@@ -1,97 +1,42 @@
 import numpy as np
+from utils.tools import is_missing, parse_age
 
 
 def create_reward_penalty_graph(ph_dict, labels, train_idx, val_idx, test_idx, args):
-    scores = args.scores
+    """R/P use training diagnoses only; label-free mode assigns all matches to M."""
     num_nodes = len(labels)
-
-    # reward graph: subjects i and j have the same label and score, r(i,j) + 1
-    # penalty_graph: subjects i and j have different labels but the same scores, p(i,j) + 1
-    # motivation_graph: the labels of subjects i and j are unknown and their scores are the same, m(i,j) + 1
-    reward_graph = np.zeros((len(scores), num_nodes, num_nodes))
-    penalty_graph = np.zeros((len(scores), num_nodes, num_nodes))
-    motivation_graph = np.zeros((len(scores), num_nodes, num_nodes))
-
-    for l, score in enumerate(scores):
-        label_dict = ph_dict[score]
+    train_idx, val_idx, test_idx = [np.asarray(idx, dtype=int) for idx in (train_idx, val_idx, test_idx)]
+    # Only compatibility mode permits validation to alias the entire test fold.
+    test_as_val = getattr(args, 'val_ratio', None) == 0 and np.array_equal(val_idx, test_idx)
+    joined = np.concatenate([train_idx, test_idx] if test_as_val else [train_idx, val_idx, test_idx])
+    if len(joined) != num_nodes or not np.array_equal(np.sort(joined), np.arange(num_nodes)):
+        raise ValueError('RPM splits must be disjoint and cover all nodes')
+    train_mask = np.zeros(num_nodes, dtype=bool)
+    use_labels = getattr(args, 'rpm_use_labels', True)
+    train_mask[train_idx] = use_labels
+    known = train_mask[:, None] & train_mask[None, :]
+    same_label = np.zeros((num_nodes, num_nodes), dtype=bool)
+    if use_labels:
+        # Never index diagnostic labels of validation/test nodes.
+        train_labels = np.asarray(labels)[train_idx].ravel()
+        if not np.isin(train_labels, [0, 1]).all():
+            raise ValueError('RPM training diagnoses must be binary')
+        same_label[np.ix_(train_idx, train_idx)] = train_labels[:, None] == train_labels[None, :]
+    graphs = []
+    for score in args.scores:
+        values = ph_dict[score]
+        if len(values) != num_nodes:
+            raise ValueError(f'Unaligned phenotype column: {score}')
         if score in [args.ages, 'FIQ']:
-            for i in train_idx:
-                for j in train_idx:
-                    try:
-                        val = abs(float(label_dict[i]) - float(label_dict[j]))
-                        if val < 2 and (labels[i] == labels[j]):
-                            reward_graph[l, i, j] += 1
-                        elif val < 2 and (labels[i] != labels[j]):
-                            penalty_graph[l, i, j] += 1
-                    except ValueError:  # missing label
-                        pass
-                for k in val_idx:
-                    try:
-                        val = abs(float(label_dict[i]) - float(label_dict[k]))
-                        if val < 2:
-                            motivation_graph[l, i, k] += 1
-                            motivation_graph[l, k, i] += 1
-                    except ValueError:  # missing label
-                        pass
-                for v in test_idx:
-                    try:
-                        val = abs(float(label_dict[i]) - float(label_dict[v]))
-                        if val < 2:
-                            motivation_graph[l, i, v] += 1
-                            motivation_graph[l, v, i] += 1
-                    except ValueError:  # missing label
-                        pass
-
-            for i in val_idx:
-                for k in val_idx:
-                    try:
-                        val = abs(float(label_dict[i]) - float(label_dict[k]))
-                        if val < 2:
-                            motivation_graph[l, i, k] += 1
-                    except ValueError:  # missing label
-                        pass
-                for v in test_idx:
-                    try:
-                        val = abs(float(label_dict[i]) - float(label_dict[v]))
-                        if val < 2:
-                            motivation_graph[l, i, v] += 1
-                            motivation_graph[l, v, i] += 1
-                    except ValueError:  # missing label
-                        pass
-
-            for i in test_idx:
-                for v in test_idx:
-                    try:
-                        val = abs(float(label_dict[i]) - float(label_dict[v]))
-                        if val < 2:
-                            motivation_graph[l, i, v] += 1
-                    except ValueError:  # missing label
-                        pass
-
+            numeric = np.asarray([parse_age(v) for v in values], dtype=float)
+            valid = np.isfinite(numeric)
+            match = np.abs(numeric[:, None] - numeric[None, :]) < 2
         else:
-            for i in train_idx:
-                for j in train_idx:
-                    if (label_dict[i] == label_dict[j]) and (labels[i] == labels[j]):
-                        reward_graph[l, i, j] += 1
-                    elif (label_dict[i] == label_dict[j]) and (labels[i] != labels[j]):
-                        penalty_graph[l, i, j] += 1
-                for k in val_idx:
-                    motivation_graph[l, i, k] += 1
-                    motivation_graph[l, k, i] += 1
-                for v in test_idx:
-                    motivation_graph[l, i, v] += 1
-                    motivation_graph[l, v, i] += 1
-
-            for i in val_idx:
-                for k in val_idx:
-                    motivation_graph[l, i, k] += 1
-                for v in test_idx:
-                    motivation_graph[l, i, v] += 1
-                    motivation_graph[l, v, i] += 1
-
-            for i in test_idx:
-                for v in test_idx:
-                    motivation_graph[l, i, v] += 1
-
-        final_graph = np.stack((reward_graph, penalty_graph, motivation_graph), axis=1)
-        return final_graph
+            valid = np.asarray([not is_missing(v) for v in values])
+            categorical = np.asarray([str(v).strip() for v in values])
+            match = categorical[:, None] == categorical[None, :]
+        match &= valid[:, None] & valid[None, :]
+        graphs.append(np.stack([match & known & same_label,
+                                match & known & ~same_label,
+                                match & ~known], axis=0))
+    return np.asarray(graphs, dtype=np.float32)

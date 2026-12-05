@@ -1,4 +1,3 @@
-import torch
 from math import log10
 import numpy as np 
 from sklearn.metrics import roc_auc_score, precision_recall_fscore_support
@@ -30,7 +29,7 @@ class AverageMeter(object):
 
 
 def accuracy(preds, labels):
-    """Accuracy, auc with masking.Acc of the masked samples"""
+    """Return the number of correct predictions and the mean accuracy."""
     correct_prediction = np.equal(np.argmax(preds, 1), labels).astype(np.float32)
     return np.sum(correct_prediction), np.mean(correct_prediction)
 
@@ -44,16 +43,18 @@ def prf(preds, labels):
 
 
 def auc(preds, labels, is_logit=True):
-    ''' input: logits, labels  ''' 
-    if is_logit:
-        pos_probs = softmax(preds, axis=1)[:, 1]
-    else:
-        pos_probs = preds[:, 1]
-    try:
-        auc_out = roc_auc_score(labels, pos_probs)
-    except:
-        auc_out = 0
-    return auc_out
+    """Patient (1) AUC; invalid labels/probabilities are explicit errors."""
+    preds, labels = np.asarray(preds), np.asarray(labels)
+    if labels.ndim != 1 or preds.shape != (len(labels), 2) or len(labels) == 0:
+        raise ValueError('AUC requires logits/probabilities [N,2] and labels [N]')
+    if not np.isfinite(preds).all() or not np.isfinite(labels).all():
+        raise ValueError('Non-finite AUC inputs')
+    if not np.array_equal(np.unique(labels), [0, 1]):
+        raise ValueError('AUC requires both HC (0) and patient (1)')
+    probabilities = softmax(preds, axis=1) if is_logit else preds
+    if (probabilities < 0).any() or (probabilities > 1).any() or not np.allclose(probabilities.sum(axis=1), 1):
+        raise ValueError('Invalid binary probabilities')
+    return float(roc_auc_score(labels, probabilities[:, 1]))
 
 
 def numeric_score(pred, gt):

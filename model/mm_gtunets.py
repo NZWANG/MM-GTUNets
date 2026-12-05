@@ -3,16 +3,17 @@ import torch
 from torch_geometric.utils import dropout_edge, dense_to_sparse
 import torch.nn.functional as F
 import torch.nn as nn
-from utils.tools import cal_feature_sim, EarlyStopping
+from utils.tools import cal_feature_sim, EarlyStopping, check_gradients
 from model.gtunet import GTUNet
-import os
+import csv
+from pathlib import Path
 
 
 class VAE(nn.Module):
     def __init__(self, args):
         super(VAE, self).__init__()
         self.args = args
-        self.input_dim = len(args.scores)
+        self.input_dim = args.vae_input_dim
         self.hidden_dim = 256
         self.latent_dim = args.node_dim
         self.encoder = nn.Sequential(
@@ -36,6 +37,10 @@ class VAE(nn.Module):
         eps = torch.randn_like(std)
         return mu + eps * std
 
+    @torch.no_grad()
+    def encode_mean(self, x):
+        return self.encoder(x)[:, :self.latent_dim]
+
     def forward(self, x):
         mu_logvar = self.encoder(x)
         mu = mu_logvar[:, :self.latent_dim]
@@ -47,63 +52,67 @@ class VAE(nn.Module):
         # calculating KL divergence
         kl_divergence = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp())
         total_loss = reconstruction_loss + kl_divergence
+        self.last_losses = dict(reconstruction=float(reconstruction_loss.detach()),
+                                kl=float(kl_divergence.detach()), total=float(total_loss.detach()))
         return z, total_loss
 
 
-class CustomConv2d(nn.Conv2d):
-    def __init__(self, in_channels, out_channels):
-        super(CustomConv2d, self).__init__(in_channels, out_channels, kernel_size=1, stride=1, padding=0, bias=False)
-        self.weight.data = torch.abs(self.weight.data)
-        self.weight.data[:, 1, :, :] = - self.weight.data[:, 1, :, :]
+class CustomConv2d(nn.Module):
+    """Constrained 1x1 R/P/M linear combination, independently fitted per attribute."""
+
+    def __init__(self, in_channels=3, out_channels=1):
+        super().__init__()
+        if (in_channels, out_channels) != (3, 1):
+            raise ValueError('AMRS requires three RPM channels and one output')
+        initial = nn.Conv2d(3, 1, 1, bias=False).weight.detach().abs().flatten()
+        reward = torch.maximum(initial[0], initial[2]).clamp_min(1e-6)
+        motivation = initial[2].clamp_min(1e-6)
+        gap = initial[1].clamp_min(1e-6)
+        def inverse_softplus(x):
+            return x + torch.log(-torch.expm1(-x))
+        self.raw_reward = nn.Parameter(inverse_softplus(reward))
+        self.raw_motivation = nn.Parameter(inverse_softplus(motivation))
+        self.raw_penalty = nn.Parameter(inverse_softplus(gap))
+
+    def coefficients(self):
+        reward = F.softplus(self.raw_reward)
+        motivation = F.softplus(self.raw_motivation)
+        penalty = -(reward + motivation + F.softplus(self.raw_penalty) + 1e-6)
+        return reward, penalty, motivation
+
+    @property
+    def weight(self):
+        return torch.stack(self.coefficients()).view(1, 3, 1, 1)
 
     def forward(self, x):
-        # Execute custom operation during forward pass
-        self.weight.data[:, 1, :, :] = -torch.max(torch.abs(self.weight.data[:, 1, :, :]),
-                                                  self.weight.data[:, 1, :, :] + self.weight.data[:, 2, :, :])
-        self.weight.data[:, 0, :, :] = torch.max(self.weight.data[:, 0, :, :], self.weight.data[:, 2, :, :])
-        return super(CustomConv2d, self).forward(x)
+        return (torch.stack(self.coefficients())[:, None, None] * x).sum(dim=-3)
 
 
 class RP_Attention(nn.Module):
     def __init__(self, args):
-        super(RP_Attention, self).__init__()
-        self.args = args
+        super().__init__()
         self.num_score = len(args.scores)
-        self.device = args.device
+        initial_alpha = torch.rand(self.num_score).clamp_min(1e-8)
+        self.alpha_logits = nn.Parameter(initial_alpha.log())
+        self.convs = nn.ModuleList([CustomConv2d(3, 1) for _ in args.scores])
 
-        # weight parameters for phenotypic data
-        self.weights = nn.Parameter(torch.rand(self.num_score)).to(self.device)
-        self.weights.data /= self.weights.data.sum()
-
-        # reward, penalty and incentive coefficients
-        self.conv = CustomConv2d(in_channels=3, out_channels=1)
-        self.convs = torch.nn.ModuleList()
-        for i in range(self.num_score):
-            self.convs.append(self.conv)
+    @property
+    def weights(self):
+        return self.alpha_logits.softmax(dim=0)
 
     def forward(self, affinity_graphs):
-        outputs = []
-        value = []
-
-        for i in range(self.num_score):
-            outputs.append(F.sigmoid(self.convs[i](affinity_graphs[i]).squeeze()))
-            reward = self.convs[i].weight.data[:, 0, :, :].squeeze()
-            penalty = self.convs[i].weight.data[:, 1, :, :].squeeze()
-            value.append(self.cal_value(affinity_graphs[i], reward, penalty))
-
-        outputs = torch.stack(outputs)
-        rp_graph = (self.weights.view(self.num_score, 1, 1) * outputs).sum(dim=0)
-
-        value = torch.tensor(value).sum()
-
-        return rp_graph, value
+        if affinity_graphs.ndim != 4 or affinity_graphs.shape[:2] != (self.num_score, 3):
+            raise ValueError('Expected RPM shape [attributes, 3, N, N]')
+        alpha = self.weights
+        combined = torch.stack([conv(affinity_graphs[i]) for i, conv in enumerate(self.convs)])
+        rp_graph = torch.sigmoid((alpha[:, None, None] * combined).sum(dim=0))
+        values = torch.stack([self.cal_value(affinity_graphs[i], *conv.coefficients()[:2])
+                              for i, conv in enumerate(self.convs)])
+        return rp_graph, (alpha * values).sum()
 
     def cal_value(self, graphs, reward, penalty):
-        reward_graph = graphs[0, :, :]
-        penalty_graph = graphs[1, :, :]
-
-        value = torch.sum(F.relu(reward * reward_graph + penalty * penalty_graph)) / (self.args.num_subjects ** 2)
-        return value
+        # With mutually exclusive R/P, direct penalty gradient through ReLU may be zero.
+        return F.relu(reward * graphs[0] + penalty * graphs[1]).mean()
 
 
 class Multimodal_Attention(nn.Module):
@@ -115,8 +124,7 @@ class Multimodal_Attention(nn.Module):
         self.ph_lin = nn.Linear(self.channel, self.channel)
 
     def cal_attention_score(self, attention, shared_attention):
-        attention_score = torch.trace(torch.mm(attention, attention.t())) / torch.trace(
-            torch.mm(shared_attention, shared_attention.t()))
+        attention_score = attention.square().sum() / shared_attention.square().sum().clamp_min(1e-8)
         return attention_score
 
     def forward(self, img_embed, ph_embed):
@@ -129,7 +137,7 @@ class Multimodal_Attention(nn.Module):
         # modality weight calculation
         img_shared_score = self.cal_attention_score(img_attention, shared_attention)
         ph_shared_score = self.cal_attention_score(ph_attention, shared_attention)
-        attention_scores = F.softmax(torch.tensor([img_shared_score, ph_shared_score]), dim=0)
+        attention_scores = F.softmax(torch.stack([img_shared_score, ph_shared_score]), dim=0)
         img_weight = attention_scores[0]
         ph_weight = attention_scores[1]
 
@@ -147,7 +155,8 @@ class MM_GTUNets(nn.Module):
         self.device = args.device
         self.dropout = args.dropout
         self.edge_drop = args.edge_drop
-        self.load_pretrain = True
+        self._vae_frozen = False
+        self._use_raw_phenotype = False
         self.setup_vae_pretrain()
         self.setup_attenton()
 
@@ -161,118 +170,223 @@ class MM_GTUNets(nn.Module):
             torch.nn.ReLU(),
             nn.BatchNorm1d(256),
             torch.nn.Linear(256, args.num_classes))
+        self.classifier_dropout = nn.Dropout(getattr(args, 'classifier_dropout', 0.0))
+        self.fc_skip = None
+        if getattr(args, 'fc_skip', False):
+            # Preserve subject-specific FC information before population aggregation.
+            # Linear initializes randomly before we zero it. Preserve the CPU RNG
+            # so enabling this branch does not change the fold's VAE pretraining.
+            with torch.random.fork_rng(devices=[]):
+                self.fc_skip = nn.Sequential(
+                    nn.LayerNorm(args.node_dim, elementwise_affine=False),
+                    nn.Dropout(getattr(args, 'classifier_dropout', 0.0)),
+                    nn.Linear(args.node_dim, args.num_classes))
+                # Begin with the original classifier's logits and learn the correction.
+                nn.init.zeros_(self.fc_skip[-1].weight)
+                nn.init.zeros_(self.fc_skip[-1].bias)
 
     def setup_vae_pretrain(self):
         self.vae = VAE(self.args)
-        self.init_vae_optimizer()
         self.init_vae_save_path()
         self.init_vae_early_stop()
+
+    def freeze_vae(self):
+        self.vae.requires_grad_(False)
+        for parameter in self.vae.parameters():
+            parameter.grad = None
+        self.vae.eval()
+        self._vae_frozen = True
+
+    def enable_concat_phenotype(self):
+        """Use a fresh classifier on multimodal and raw phenotype features."""
+        self._use_raw_phenotype = True
+        self.clf = nn.Sequential(
+            torch.nn.Linear(self.args.out + self.args.vae_input_dim, 256),
+            torch.nn.ReLU(),
+            nn.BatchNorm1d(256),
+            torch.nn.Linear(256, self.args.num_classes)).to(self.device)
+        self.clf.train(self.training)
+        self.classifier_dropout.train(self.training)
+
+    def enable_end_to_end_training(self):
+        if not self._vae_frozen:
+            raise RuntimeError('Pretrain and freeze the VAE before end-to-end training')
+        self.enable_concat_phenotype()
+        for parameter in self.parameters():
+            parameter.requires_grad_(True)
+        self.vae.requires_grad_(False)
+        self.vae.eval()
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self._vae_frozen:
+            self.vae.eval()
+        return self
 
     def setup_attenton(self):
         self.rp_attention = RP_Attention(self.args)
         self.mm_attention = Multimodal_Attention(self.args)
 
     def init_vae_save_path(self):
-        self.vae_save_path = self.args.ckpt_path + "/fold{}_pretrain.pth".format(self.fold)
+        self.vae_save_path = str(Path(self.args.ckpt_path) / f"fold{self.fold}_pretrain.pth")
 
     def init_vae_optimizer(self):
         self.vae_optimizer = torch.optim.Adam(self.vae.parameters(), lr=self.args.vae_lr,
                                               weight_decay=5e-4)
 
     def init_vae_early_stop(self):
-        self.early_stopping = EarlyStopping(patience=self.args.early_stop, verbose=True)
+        self.early_stopping = EarlyStopping(patience=getattr(self.args, 'vae_early_stop', self.args.early_stop),
+                                            verbose=True)
 
     def load_vae(self):
-        # loading pre-trained parameters
-        self.vae.load_state_dict(torch.load(self.vae_save_path, map_location=self.device))
+        if not self._vae_frozen:
+            checkpoint = torch.load(self.vae_save_path, map_location=self.device, weights_only=True)
+            self.vae.load_state_dict(checkpoint['state_dict'], strict=True)
+            self.freeze_vae()
 
-        # freeze the parameters
-        for param in self.vae.parameters():
-            param.requires_grad = False
-
-    def train_vae(self, ph_features):
+    def train_vae(self, ph_features, train_ind):
+        if self._vae_frozen:
+            raise RuntimeError('Each fold must start with a fresh VAE')
+        epochs = self.args.vae_epochs
+        if epochs < 1:
+            raise ValueError('VAE pretraining requires at least one epoch')
+        # Construct the optimizer after the complete model has moved to its device.
+        self.init_vae_optimizer()
+        ph_features = ph_features[train_ind].to(self.device)
+        if not torch.isfinite(ph_features).all() or ((ph_features < 0) | (ph_features > 1)).any():
+            raise ValueError('VAE training inputs must be finite and in [0, 1]')
+        best_loss, best_epoch = float('inf'), -1
+        epochs_run = 0
+        self.init_vae_early_stop()
+        path = Path(self.vae_save_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            raise FileExistsError(f'Refusing to overwrite VAE checkpoint: {path}')
         print("Start pretraining vae...")
-        best_loss = 1e50
-        best_epo = 0
-        ph_features = ph_features.to(self.device)
-        for epoch in range(3000):
-            self.vae.train()
-            self.vae_optimizer.zero_grad()
-            with torch.set_grad_enabled(True):
+        with path.with_name(f'fold{self.fold}_vae_log.csv').open('w', encoding='utf-8', newline='') as handle:
+            writer = csv.DictWriter(handle, fieldnames=['epoch', 'reconstruction', 'kl', 'total'])
+            writer.writeheader()
+            for epoch in range(epochs):
+                epochs_run = epoch + 1
+                self.vae.train()
+                self.vae_optimizer.zero_grad(set_to_none=True)
                 _, loss = self.vae(ph_features)
-
-            loss.backward()
-            self.vae_optimizer.step()
-
-            if epoch % 100 == 0:
-                print(
-                    "Epoch: {},\tlr: {:.5f},\tloss: {:.5f}".format(epoch, self.vae_optimizer.param_groups[0]['lr'],
-                                                                   loss.item()))
-            if best_loss > loss:
-                best_loss = loss
-                best_epo = epoch
-                if (self.args.ckpt_path != ''):
-                    if not os.path.exists(self.args.ckpt_path):
-                        os.makedirs(self.args.ckpt_path)
-                    torch.save(self.vae.state_dict(), self.vae_save_path)
-                    # print("Epoch:{} {} Saved vae to:{}".format(epoch, "\u2714", self.vae_save_path))
-
-            self.early_stopping(loss, self.vae)
-            if self.early_stopping.early_stop:
-                print("Early stopping")
-                break
-
-        print("\r\n => Fold {} best pretrain vae loss {:.5f}, epoch {}\n".format(self.fold, best_loss, best_epo))
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f'Non-finite VAE loss at epoch {epoch}')
+                current = float(loss.detach())
+                writer.writerow(dict(epoch=epoch, **self.vae.last_losses))
+                handle.flush()
+                if epoch % 100 == 0:
+                    lr = self.vae_optimizer.param_groups[0]['lr']
+                    print(f"VAE Epoch: {epoch},\tlr: {lr:.5f},\tloss: {current:.5f},"
+                          f"\treconstruction: {self.vae.last_losses['reconstruction']:.5f},"
+                          f"\tKL: {self.vae.last_losses['kl']:.5f}")
+                # Loss and saved parameters describe the same pre-update state.
+                if current < best_loss:
+                    best_loss, best_epoch = current, epoch
+                    torch.save(dict(state_dict=self.vae.state_dict(), loss=current, epoch=epoch,
+                                    train_indices=np.asarray(train_ind).tolist(),
+                                    input_dim=self.vae.input_dim), path)
+                    print(f"VAE Epoch:{epoch} \u2714 Saved model to:{path}", flush=True)
+                self.early_stopping(current, self.vae)
+                if self.early_stopping.early_stop:
+                    print(f"VAE Early stopping at epoch {epoch} (patience: {self.early_stopping.patience})")
+                    break
+                loss.backward()
+                check_gradients(self.vae)
+                self.vae_optimizer.step()
+        self.vae_training = dict(best_epoch=best_epoch, best_loss=best_loss, epochs_run=epochs_run)
+        print(f"\n => Fold {self.fold} best pretrain vae loss {best_loss:.5f}, epoch {best_epoch}\n")
+        self.load_vae()
+        return self.vae_training
 
     def create_rp_graph(self, affinity_graphs):
         rp_graph, value = self.rp_attention(affinity_graphs)
 
         return rp_graph, value
 
+    def build_population_graph(self, similarity, rp_graph):
+        graph = similarity * rp_graph
+        topk = getattr(self.args, 'graph_topk', 0)
+        if topk == 0 or graph.shape[0] <= 1:
+            return graph
+        # Choose neighbors without diagnostic labels; RPM only adjusts retained edges.
+        # Symmetric union gives at least k and potentially more than k neighbors.
+        with torch.no_grad():
+            ranking = similarity.detach().clone()
+            ranking.fill_diagonal_(-torch.inf)
+            neighbors = ranking.topk(min(topk, len(graph) - 1), dim=1).indices
+            mask = torch.zeros_like(graph, dtype=torch.bool).scatter_(1, neighbors, True)
+            mask = mask | mask.T
+            mask.fill_diagonal_(True)
+        return graph * mask
+
     def cal_graph_loss(self, img_embed, ph_embed):
-        L = torch.diagflat(torch.sum(self.fused_graph, -1)) - self.fused_graph
-        # smoothness loss
+        L = torch.diag(self.fused_graph.sum(dim=-1)) - self.fused_graph
         img_smh_loss = self.cal_smh_loss(img_embed, L)
         ph_smh_loss = self.cal_smh_loss(ph_embed, L)
-
-        # degree loss
         deg_loss = self.cal_deg_loss()
-
-        # graph regularization
         img_loss = self.args.smh * img_smh_loss + self.args.deg * deg_loss
         ph_loss = self.args.smh * ph_smh_loss + self.args.deg * deg_loss
-
-        # reward regularization
         reward_loss = self.cal_reward_loss()
-
         graph_loss = self.img_weight * img_loss + self.ph_weight * (ph_loss + reward_loss)
-
+        self.loss_terms = dict(img_smooth=img_smh_loss, ph_smooth=ph_smh_loss,
+                               degree=deg_loss, reward=reward_loss, graph=graph_loss)
         return graph_loss
 
     def cal_smh_loss(self, embed, L):
-        smh_loss = torch.trace(torch.mm(embed.T, torch.mm(L, embed)) / torch.prod(
-            torch.tensor(self.fused_graph.shape, dtype=torch.float)))
-        return smh_loss
+        smoothness = torch.trace(embed.T @ L @ embed) / self.fused_graph.shape[0] ** 2
+        return smoothness.clamp_min(0)
 
     def cal_deg_loss(self):
-        one = torch.ones(self.fused_graph.size(-1)).to(self.device)
-        deg_loss = torch.sum(torch.mm(self.fused_graph, one.unsqueeze(-1) + 1e-5).log()) / self.fused_graph.shape[
-            -1]
-        return deg_loss
+        degree = self.fused_graph.sum(dim=-1)
+        return -torch.log(degree.clamp_min(1e-8)).mean()
 
     def cal_reward_loss(self):
+        if not getattr(self.args, 'rpm_use_labels', True):
+            # Label-free graphs have no R channel, so inverse reward is undefined.
+            return self.value.new_zeros(())
         reward_loss = self.args.val * (1 / (self.value + 1e-5))
         return reward_loss
+
+    @torch.no_grad()
+    def graph_statistics(self, previous_graph):
+        graph = self.fused_graph.detach()
+        off_diagonal = ~torch.eye(len(graph), dtype=torch.bool, device=graph.device)
+        edges = graph[off_diagonal]
+        updates = (graph - previous_graph)[off_diagonal].abs()
+        alpha_gradient = self.rp_attention.alpha_logits.grad
+        if alpha_gradient is None:
+            raise RuntimeError('Missing adaptive graph alpha gradient')
+        statistics = dict(edge_min=float(edges.min()), edge_mean=float(edges.mean()), edge_max=float(edges.max()),
+                          edge_std=float(edges.std(unbiased=False)), density=float((edges > 0).float().mean()),
+                          update_mean=float(updates.mean()), update_max=float(updates.max()),
+                          alpha_grad_norm=float(alpha_gradient.norm()))
+        for name, alpha, conv in zip(self.args.scores, self.rp_attention.weights, self.rp_attention.convs):
+            gradients = [parameter.grad for parameter in conv.parameters()]
+            if any(gradient is None for gradient in gradients):
+                raise RuntimeError(f'Missing adaptive graph beta gradient: {name}')
+            statistics[name + '/alpha'] = float(alpha)
+            for channel, coefficient in zip(('R', 'P', 'M'), conv.coefficients()):
+                statistics[name + '/beta_' + channel] = float(coefficient)
+            statistics[name + '/beta_grad_norm'] = float(torch.stack([gradient.norm() for gradient in gradients]).norm())
+        return statistics
+
+    @torch.no_grad()
+    def modality_statistics(self):
+        """Current attention weights; these are not whole-model attributions."""
+        return dict(img_weight=float(self.img_weight.detach()), ph_weight=float(self.ph_weight.detach()))
 
     def forward(self, img_features, ph_features, affinity_graphs):
         img_features = img_features.to(self.device)
         ph_features = ph_features.to(self.device)
+        raw_ph_features = ph_features
         affinity_graphs = affinity_graphs.to(self.device)
 
         # reconstruction of phenotypic features
-        if self.load_pretrain:
-            self.load_vae()
-        ph_features, _ = self.vae(ph_features)
+        if not self._vae_frozen:
+            raise RuntimeError('Pretrain or restore and freeze the fold VAE before forwarding')
+        ph_features = self.vae.encode_mean(ph_features)
 
         # construct the affinity graph
         self.rp_graph, self.value = self.create_rp_graph(affinity_graphs)
@@ -282,13 +396,13 @@ class MM_GTUNets(nn.Module):
         self.fused_sim = cal_feature_sim(fused_embed)
 
         # compute adaptive reward population graph
-        self.fused_graph = self.fused_sim * self.rp_graph
+        self.fused_graph = self.build_population_graph(self.fused_sim, self.rp_graph)
         fused_index, fused_attr = dense_to_sparse(self.fused_graph)
         fused_attr = fused_attr.view(-1, 1)
 
         # edge dropout
         if self.training and (self.edge_drop > 0):
-            fused_index, fused_mask = dropout_edge(fused_index)
+            fused_index, fused_mask = dropout_edge(fused_index, p=self.edge_drop, training=True)
             fused_attr = fused_attr[fused_mask]
 
         img_embed = self.img_unet(img_features, fused_index, fused_attr)
@@ -300,6 +414,13 @@ class MM_GTUNets(nn.Module):
         # computing graph loss
         graph_loss = self.cal_graph_loss(img_embed, ph_embed)
 
-        outputs = self.clf(self.joint_embed)
+        classifier_input = (torch.cat((self.joint_embed, raw_ph_features), dim=1)
+                            if self._use_raw_phenotype else self.joint_embed)
+        classifier_features = self.clf[0](classifier_input)
+        classifier_features = self.clf[1](classifier_features)
+        classifier_features = self.clf[2](classifier_features)
+        outputs = self.clf[3](self.classifier_dropout(classifier_features))
+        if self.fc_skip is not None:
+            outputs = outputs + self.fc_skip(img_features)
 
         return outputs, graph_loss

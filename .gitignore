@@ -1,10 +1,10 @@
-# 项目排除路径
 #/data
 /failed_demo/
 /save_model/
 /figures/
 /log/
 /result/
+data/
 # Python bytecode
 *.pyc
 
@@ -22,3 +22,12 @@ __pycache__/
 # IDE
 .vscode/
 .idea/
+
+# data
+.data/
+
+# Local repair specifications, quick checks and generated run artifacts
+/tests/
+/.pytest_cache/
+/.serena/
+/runs/

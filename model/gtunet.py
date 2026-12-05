@@ -47,11 +47,16 @@ class GTUNet(torch.nn.Module):
         self.down_convs.append(self.down_in_hid_conv)
         for i in range(depth):
             self.pools.append(TopKPooling(channels, self.pool_ratios[i]))
-            self.down_convs.append(self.down_hid_conv)
+            # Keep the first-layer alias for existing checkpoint keys.
+            conv = (self.down_hid_conv if i == 0 else
+                    TransformerConv(channels, channels, edge_dim=edge_dim, heads=1, beta=True))
+            self.down_convs.append(conv)
 
         self.up_convs = torch.nn.ModuleList()
         for i in range(depth - 1):
-            self.up_convs.append(self.up_in_hid_conv)
+            conv = (self.up_in_hid_conv if i == 0 else
+                    TransformerConv(in_channels, channels, edge_dim=edge_dim, heads=1, beta=True))
+            self.up_convs.append(conv)
         self.up_convs.append(self.up_in_out_conv)
 
         self.reset_parameters()
@@ -110,7 +115,7 @@ class GTUNet(torch.nn.Module):
             x = self.up_convs[i](x, edge_index, edge_weight)
             x = self.act(x) if i < self.depth - 1 else x
 
-        x = F.dropout(x, p=self.dropout)
+        x = F.dropout(x, p=self.dropout, training=self.training)
 
         return x
 
